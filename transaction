@@ -1,0 +1,273 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Three.js Video Transitions — Demo</title>
+<style>
+  body{margin:0;font-family:system-ui;background:#0f172a;color:#fff}
+  #ui{position:fixed;left:12px;top:12px;z-index:10;background:rgba(0,0,0,0.45);padding:12px;border-radius:8px}
+  label,input,select,button{display:block;margin:6px 0}
+  canvas{display:block}
+  .small{font-size:12px;color:#cbd5e1}
+</style>
+</head>
+<body>
+<div id="ui">
+  <div class="small">Load two videos or images (video recommended)</div>
+  <label>Left (A) file: <input id="fileA" type="file" accept="video/*,image/*"></label>
+  <label>Right (B) file: <input id="fileB" type="file" accept="video/*,image/*"></label>
+
+  <label>Transition:
+    <select id="transition">
+      <option value="fade">Fade</option>
+      <option value="wipe">Wipe</option>
+      <option value="circle">Circle</option>
+      <option value="zoom">Zoom</option>
+    </select>
+  </label>
+
+  <label>Progress: <input id="progress" type="range" min="0" max="1" step="0.01" value="0"></label>
+
+  <button id="autoBtn">Auto Play Transition</button>
+  <button id="recordBtn">Start Recording</button>
+  <div id="status" class="small"></div>
+</div>
+
+<!-- three.js from CDN -->
+<script src="https://unpkg.com/three@0.154.0/build/three.min.js"></script>
+
+<script>
+(async function(){
+  // Basic three.js scene
+  const scene = new THREE.Scene();
+  const camera = new THREE.OrthographicCamera(-1,1,1,-1,0,1);
+  const renderer = new THREE.WebGLRenderer({antialias:true});
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  document.body.appendChild(renderer.domElement);
+
+  // Plane geometry fullscreen
+  const geom = new THREE.PlaneGeometry(2,2);
+
+  // Shader material with uniforms for two textures and progress
+  const frag = `
+  precision mediump float;
+  uniform sampler2D texA;
+  uniform sampler2D texB;
+  uniform float progress;
+  uniform int mode; // 0 fade 1 wipe 2 circle 3 zoom
+  varying vec2 vUv;
+
+  // simple smoothstep helper
+  float softstep(float a, float b, float x){
+    float t = clamp((x - a)/(b - a), 0.0, 1.0);
+    return t*t*(3.0-2.0*t);
+  }
+
+  void main(){
+    vec2 uv = vUv;
+    vec4 a = texture2D(texA, uv);
+    vec4 b = texture2D(texB, uv);
+    float p = progress;
+
+    if(mode==0){
+      // fade
+      gl_FragColor = mix(a,b,p);
+      return;
+    } else if(mode==1){
+      // wipe left -> right
+      float edge = p;
+      float t = smoothstep(edge-0.02, edge+0.02, uv.x);
+      gl_FragColor = mix(a,b, t);
+      return;
+    } else if(mode==2){
+      // circle reveal from center
+      vec2 c = uv - vec2(0.5);
+      float dist = length(c);
+      float r = 0.707 * p; // max radius ~0.7
+      float t = smoothstep(r-0.02, r+0.02, dist);
+      gl_FragColor = mix(b,a,t); // show b inside circle
+      return;
+    } else {
+      // zoom transition: zoom out A, zoom in B
+      float zs = 1.0 + (1.0 - p)*0.5; // A zoom in -> out
+      float zb = 1.0 + p*0.5; // B zoom
+      vec2 c = uv - 0.5;
+      vec2 ua = c / zs + 0.5;
+      vec2 ub = c / zb + 0.5;
+      vec4 ca = texture2D(texA, ua);
+      vec4 cb = texture2D(texB, ub);
+      // crossfade based on progress
+      gl_FragColor = mix(ca, cb, smoothstep(0.0,1.0,p));
+      return;
+    }
+  }`;
+
+  const vert = `
+  varying vec2 vUv;
+  void main(){ vUv = uv; gl_Position = vec4(position,1.0); }
+  `;
+
+  // placeholders: 1x1 white
+  const white = new Uint8Array([255,255,255,255]);
+  const texA = new THREE.DataTexture(white,1,1,THREE.RGBAFormat);
+  const texB = new THREE.DataTexture(white,1,1,THREE.RGBAFormat);
+  texA.needsUpdate = true; texB.needsUpdate = true;
+
+  const material = new THREE.ShaderMaterial({
+    uniforms: {
+      texA: { value: texA },
+      texB: { value: texB },
+      progress: { value: 0.0 },
+      mode: { value: 0 }
+    },
+    vertexShader: vert,
+    fragmentShader: frag
+  });
+
+  const mesh = new THREE.Mesh(geom, material);
+  scene.add(mesh);
+
+  // UI elements
+  const fileA = document.getElementById('fileA');
+  const fileB = document.getElementById('fileB');
+  const transitionSel = document.getElementById('transition');
+  const progressEl = document.getElementById('progress');
+  const autoBtn = document.getElementById('autoBtn');
+  const recordBtn = document.getElementById('recordBtn');
+  const status = document.getElementById('status');
+
+  // helpers to create texture from file (video or image)
+  async function fileToTexture(file){
+    const url = URL.createObjectURL(file);
+    if(file.type.startsWith('video')){
+      const v = document.createElement('video');
+      v.src = url;
+      v.muted = true; v.loop = true; v.autoplay = true;
+      await v.play().catch(()=>{}); // may require user gesture
+      const tex = new THREE.VideoTexture(v);
+      tex.minFilter = THREE.LinearFilter;
+      tex.magFilter = THREE.LinearFilter;
+      tex.format = THREE.RGBAFormat;
+      return { tex, element: v };
+    } else {
+      // image
+      return new Promise((res,rej)=>{
+        const img = new Image();
+        img.onload = ()=> {
+          const tex = new THREE.Texture(img);
+          tex.needsUpdate = true;
+          res({ tex, element: img });
+        };
+        img.onerror = rej;
+        img.src = url;
+      });
+    }
+  }
+
+  let vidAelem=null, vidBelem=null;
+
+  fileA.onchange = async (e)=>{
+    const f = e.target.files && e.target.files[0];
+    if(!f) return;
+    status.textContent = 'Loading A...';
+    try{
+      const { tex, element } = await fileToTexture(f);
+      material.uniforms.texA.value = tex;
+      vidAelem = element;
+      status.textContent = 'A loaded';
+    }catch(err){ status.textContent = 'Error loading A'; console.error(err); }
+  };
+  fileB.onchange = async (e)=>{
+    const f = e.target.files && e.target.files[0];
+    if(!f) return;
+    status.textContent = 'Loading B...';
+    try{
+      const { tex, element } = await fileToTexture(f);
+      material.uniforms.texB.value = tex;
+      vidBelem = element;
+      status.textContent = 'B loaded';
+    }catch(err){ status.textContent = 'Error loading B'; console.error(err); }
+  };
+
+  transitionSel.onchange = ()=>{
+    const val = transitionSel.value;
+    const map = { 'fade':0, 'wipe':1, 'circle':2, 'zoom':3 };
+    material.uniforms.mode.value = map[val] || 0;
+  };
+
+  progressEl.oninput = (e)=>{
+    material.uniforms.progress.value = parseFloat(e.target.value);
+  };
+
+  // auto play transition
+  let autoAnim = null;
+  autoBtn.onclick = ()=>{
+    if(autoAnim){
+      cancelAnimationFrame(autoAnim); autoAnim = null; autoBtn.textContent = 'Auto Play Transition';
+      return;
+    }
+    autoBtn.textContent = 'Stop Auto';
+    const dur = 2400; // ms
+    const start = performance.now();
+    function step(now){
+      const t = (now - start) % dur;
+      const p = Math.min(1, t / dur);
+      material.uniforms.progress.value = p;
+      progressEl.value = p;
+      autoAnim = requestAnimationFrame(step);
+    }
+    autoAnim = requestAnimationFrame(step);
+  };
+
+  // resize
+  window.addEventListener('resize', ()=> {
+    renderer.setSize(window.innerWidth, window.innerHeight);
+  });
+
+  // render loop
+  function animate(){
+    requestAnimationFrame(animate);
+    // update video textures if present
+    if(material.uniforms.texA.value && material.uniforms.texA.value instanceof THREE.VideoTexture){
+      material.uniforms.texA.value.needsUpdate = true;
+    }
+    if(material.uniforms.texB.value && material.uniforms.texB.value instanceof THREE.VideoTexture){
+      material.uniforms.texB.value.needsUpdate = true;
+    }
+    renderer.render(scene, camera);
+  }
+  animate();
+
+  // Recording logic
+  let recorder = null;
+  let recordedChunks = [];
+  recordBtn.onclick = async ()=>{
+    if(recorder && recorder.state === 'recording'){
+      recorder.stop(); return;
+    }
+    // record canvas stream
+    const stream = renderer.domElement.captureStream(30); // 30 fps
+    recorder = new MediaRecorder(stream, { mimeType: 'video/webm;codecs=vp9' });
+    recordedChunks = [];
+    recorder.ondataavailable = e => { if(e.data && e.data.size) recordedChunks.push(e.data); };
+    recorder.onstop = () => {
+      const blob = new Blob(recordedChunks, { type: 'video/webm' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url; a.download = 'transition_capture.webm';
+      document.body.appendChild(a); a.click(); a.remove();
+      status.textContent = 'Recording stopped. Download started.';
+      recordBtn.textContent = 'Start Recording';
+    };
+    recorder.start();
+    status.textContent = 'Recording...';
+    recordBtn.textContent = 'Stop Recording';
+  };
+
+  // user guidance
+  status.textContent = 'Ready — load files and choose transition.';
+})();
+</script>
+</body>
+</html>
